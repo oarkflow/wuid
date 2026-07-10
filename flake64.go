@@ -34,9 +34,10 @@ type ShortID uint64
 
 // Flake is a concurrency-safe lock-free generator for coordinated 64-bit IDs.
 type Flake struct {
-	clock    Clock
-	epochMS  int64
-	workerID uint16
+	clock     Clock
+	epochMS   int64
+	workerID  uint16
+	fastClock bool
 	// state stores ((lastMillisecond + 1) << flakeSequenceBits) | sequence.
 	// The +1 offset lets zero mean uninitialized while still supporting ms=0.
 	state atomic.Uint64
@@ -50,6 +51,7 @@ func WithFlakeClock(clock Clock) FlakeOption {
 	return func(f *Flake) {
 		if clock != nil {
 			f.clock = clock
+			f.fastClock = false
 		}
 	}
 }
@@ -65,7 +67,7 @@ func NewFlake(workerID uint16, options ...FlakeOption) (*Flake, error) {
 	if workerID > flakeMaxWorkerID {
 		return nil, ErrInvalidWorkerID
 	}
-	f := &Flake{clock: realClock{}, epochMS: flakeEpochUnixMilli, workerID: workerID}
+	f := &Flake{clock: realClock{}, epochMS: flakeEpochUnixMilli, workerID: workerID, fastClock: true}
 	for _, opt := range options {
 		if opt != nil {
 			opt(f)
@@ -81,6 +83,31 @@ func (f *Flake) New() (ShortID, error) {
 	}
 	if f.clock == nil {
 		f.clock = realClock{}
+		f.fastClock = true
+	}
+
+	if f.fastClock {
+		for {
+			next := f.state.Add(1)
+			useMS := int64(next >> flakeSequenceBits)
+			seq := uint16(next & uint64(flakeMaxSequence))
+			now := fastUnixMilli() - f.epochMS
+			if now < 0 || now >= 1<<flakeTimestampBits {
+				return 0, ErrFlakeTimeRange
+			}
+			if useMS < now {
+				target := uint64(now) << flakeSequenceBits
+				if f.state.CompareAndSwap(next, target) {
+					return ShortID((uint64(now) << flakeTimeShift) | (uint64(f.workerID) << flakeWorkerShift)), nil
+				}
+				continue
+			}
+			if useMS >= 1<<flakeTimestampBits {
+				return 0, ErrFlakeTimeRange
+			}
+			v := (uint64(useMS) << flakeTimeShift) | (uint64(f.workerID) << flakeWorkerShift) | uint64(seq)
+			return ShortID(v), nil
+		}
 	}
 
 	ms := f.clock.Now().UnixMilli() - f.epochMS
@@ -93,7 +120,7 @@ func (f *Flake) New() (ShortID, error) {
 		last := int64(-1)
 		seq := uint16(0)
 		if st != 0 {
-			last = int64(st>>flakeSequenceBits) - 1
+			last = int64(st >> flakeSequenceBits)
 			seq = uint16(st & uint64(flakeMaxSequence))
 		}
 
@@ -105,7 +132,6 @@ func (f *Flake) New() (ShortID, error) {
 		var nextSeq uint16
 		if useMS == last {
 			if seq == flakeMaxSequence {
-				// Preserve collision freedom under extreme per-worker throughput.
 				for {
 					runtime.Gosched()
 					useMS = f.clock.Now().UnixMilli() - f.epochMS
@@ -124,7 +150,7 @@ func (f *Flake) New() (ShortID, error) {
 			nextSeq = 0
 		}
 
-		nextState := (uint64(useMS+1) << flakeSequenceBits) | uint64(nextSeq)
+		nextState := (uint64(useMS) << flakeSequenceBits) | uint64(nextSeq)
 		if f.state.CompareAndSwap(st, nextState) {
 			v := (uint64(useMS) << flakeTimeShift) | (uint64(f.workerID) << flakeWorkerShift) | uint64(nextSeq)
 			return ShortID(v), nil
@@ -188,11 +214,7 @@ func (id ShortID) Sequence() uint16 { return uint16(uint64(id) & uint64(flakeMax
 // Base62 returns a fixed-width 11-character Base62 representation.
 func (id ShortID) Base62() string {
 	var out [ShortEncodedLen]byte
-	v := uint64(id)
-	for i := ShortEncodedLen - 1; i >= 0; i-- {
-		out[i] = shortBase62Alphabet[v%62]
-		v /= 62
-	}
+	encodeShortBase62(uint64(id), out[:])
 	return string(out[:])
 }
 
@@ -202,12 +224,24 @@ func (id ShortID) AppendText(dst []byte) []byte { return id.AppendBase62(dst) }
 // AppendBase62 appends the fixed-width 11-character Base62 representation to dst.
 func (id ShortID) AppendBase62(dst []byte) []byte {
 	var out [ShortEncodedLen]byte
-	v := uint64(id)
-	for i := ShortEncodedLen - 1; i >= 0; i-- {
-		out[i] = shortBase62Alphabet[v%62]
-		v /= 62
-	}
+	encodeShortBase62(uint64(id), out[:])
 	return append(dst, out[:]...)
+}
+
+func encodeShortBase62(v uint64, dst []byte) {
+	if len(dst) < ShortEncodedLen {
+		panic("wuid: short base62 destination too short")
+	}
+	a := v / base62Pow9
+	v -= a * base62Pow9
+	b := v / base62Pow6
+	v -= b * base62Pow6
+	c := v / base62Pow3
+	d := v - c*base62Pow3
+	copy(dst[0:2], base62Table2[a][:])
+	copy(dst[2:5], base62Table3[b][:])
+	copy(dst[5:8], base62Table3[c][:])
+	copy(dst[8:11], base62Table3[d][:])
 }
 
 // ParseShort decodes a fixed-width or shorter Base62 ShortID.

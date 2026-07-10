@@ -7,6 +7,38 @@ import (
 
 const base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
+const (
+	base62Pow2 = uint64(62 * 62)
+	base62Pow3 = uint64(62 * 62 * 62)
+	base62Pow6 = base62Pow3 * base62Pow3
+	base62Pow8 = base62Pow2 * base62Pow6
+	base62Pow9 = base62Pow3 * base62Pow6
+)
+
+var base62Table2 = func() [62 * 62][2]byte {
+	var t [62 * 62][2]byte
+	for i := 0; i < 62*62; i++ {
+		v := i
+		t[i][1] = base62Alphabet[v%62]
+		v /= 62
+		t[i][0] = base62Alphabet[v%62]
+	}
+	return t
+}()
+
+var base62Table3 = func() [62 * 62 * 62][3]byte {
+	var t [62 * 62 * 62][3]byte
+	for i := 0; i < 62*62*62; i++ {
+		v := i
+		t[i][2] = base62Alphabet[v%62]
+		v /= 62
+		t[i][1] = base62Alphabet[v%62]
+		v /= 62
+		t[i][0] = base62Alphabet[v%62]
+	}
+	return t
+}()
+
 var base62DecodeMap = func() [256]byte {
 	var m [256]byte
 	for i := range m {
@@ -61,9 +93,25 @@ func encodeBase62Fixed(id ID, dst []byte) {
 }
 
 func encodeBase62Uint(dst []byte, v uint64) {
-	for i := len(dst) - 1; i >= 0; i-- {
-		dst[i] = base62Alphabet[v%62]
-		v /= 62
+	switch len(dst) {
+	case 2:
+		copy(dst, base62Table2[v][:])
+	case 10:
+		a := v / base62Pow8
+		v -= a * base62Pow8
+		b := v / base62Pow6
+		v -= b * base62Pow6
+		c := v / base62Pow3
+		d := v - c*base62Pow3
+		copy(dst[0:2], base62Table2[a][:])
+		copy(dst[2:4], base62Table2[b][:])
+		copy(dst[4:7], base62Table3[c][:])
+		copy(dst[7:10], base62Table3[d][:])
+	default:
+		for i := len(dst) - 1; i >= 0; i-- {
+			dst[i] = base62Alphabet[v%62]
+			v /= 62
+		}
 	}
 }
 

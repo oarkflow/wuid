@@ -1,6 +1,9 @@
 package wuid
 
-import "testing"
+import (
+	"sync/atomic"
+	"testing"
+)
 
 func BenchmarkNew(b *testing.B) {
 	b.ReportAllocs()
@@ -134,4 +137,30 @@ func BenchmarkFlakeAppendText(b *testing.B) {
 		buf = id.AppendText(buf)
 	}
 	_ = buf
+}
+
+func BenchmarkFastGeneratorNew(b *testing.B) {
+	g, err := NewFastGenerator()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = g.New()
+	}
+}
+
+func BenchmarkFastShardedNewFromShardParallel(b *testing.B) {
+	g, err := NewFastShardedGenerator(0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var shardSeed uint64
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		shard := atomic.AddUint64(&shardSeed, 1)
+		for pb.Next() {
+			_ = g.NewFromShard(shard)
+		}
+	})
 }

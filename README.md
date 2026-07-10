@@ -9,10 +9,10 @@ It provides two ID families:
 | `ID` | 22 chars Base62 | 16 bytes | Yes | None | Default public/database/event/job/request IDs |
 | `ShortID` | 11 chars Base62 | 8 bytes | Yes | Unique worker ID required | Very short internal IDs in a controlled fleet |
 
-The default `ID` is UUIDv7-compatible and intentionally avoids machine fingerprints. It uses a 48-bit Unix millisecond timestamp plus 74 bits of crypto-random monotonic entropy.
+The default `ID` is UUIDv7-compatible and intentionally avoids machine fingerprints. The package-level hot generator is seeded with `crypto/rand` and then uses a monotonic per-millisecond sequence for very high throughput. For deployments that require a fresh crypto-random UUIDv7 tail when the millisecond changes, use `NewGenerator()`.
 
 ```text
-48-bit Unix millisecond timestamp | UUIDv7 version/variant | 74-bit crypto-random monotonic entropy
+48-bit Unix millisecond timestamp | UUIDv7 version/variant | crypto-random generator prefix | monotonic sequence
 ```
 
 The canonical representation is fixed-width Base62:
@@ -50,14 +50,7 @@ func main() {
 }
 ```
 
-Use explicit error handling when random-source or clock errors must be surfaced:
-
-```go
-id, err := wuid.NewE()
-if err != nil {
-    panic(err)
-}
-```
+The package-level `New()` path is optimized for hot public identifiers. `NewE()` is retained for API symmetry and currently returns a nil error after successful package initialization. Use `NewGenerator(WithRandomReader(...), WithClock(...))` when random-source or custom-clock errors must be surfaced per generator call.
 
 ## Zero-allocation hot path
 
@@ -142,24 +135,34 @@ JSON and SQL use canonical 22-character Base62 text.
 
 ## High-concurrency generation
 
-The default `Generator` gives strict per-generator monotonic order and is safe for concurrent use:
+`New()` uses a lock-free `FastGenerator` seeded with `crypto/rand`. For explicit ownership of the hot generator:
+
+```go
+g, err := wuid.NewFastGenerator()
+if err != nil {
+    panic(err)
+}
+id := g.New()
+```
+
+`NewGenerator()` remains available for strict custom-clock/custom-random UUIDv7 generation:
 
 ```go
 g := wuid.NewGenerator()
 id, err := g.New()
 ```
 
-For extremely high-concurrency services, use a sharded generator:
+For extremely high-concurrency services, use a sharded fast generator and pass a stable worker/partition index:
 
 ```go
-g, err := wuid.NewShardedGenerator(0) // GOMAXPROCS*4 shards
+g, err := wuid.NewFastShardedGenerator(0)
 if err != nil {
     panic(err)
 }
-id, err := g.New()
+id := g.NewFromShard(workerIndex)
 ```
 
-A `ShardedGenerator` reduces single-generator mutex contention in workloads with many independent workers. Each shard is monotonic; the aggregate stream is timestamp-sortable but not strictly sequence-monotonic across shards. For maximum throughput when you already have a worker/partition index, use `NewFromShard(index)` to avoid the internal round-robin atomic counter.
+A sharded generator reduces contention in workloads with many independent workers. Each shard is monotonic; the aggregate stream is timestamp-sortable but not strictly sequence-monotonic across shards. For maximum throughput, prefer `NewFromShard(index)` to avoid the internal round-robin atomic counter.
 
 ## 64-bit shortest mode
 
@@ -228,7 +231,7 @@ go test -bench=. -benchmem
 
 ## Security and uniqueness
 
-Default `ID` values are globally unique in practical cryptographic terms without central coordination. The generator uses `crypto/rand` for per-millisecond entropy and monotonic increments inside the same millisecond.
+Default `ID` values are globally unique in practical cryptographic terms without central coordination. The package-level generator uses `crypto/rand` at startup to create a high-entropy generator prefix and then uses monotonic sequences for speed. `NewGenerator()` uses `crypto/rand` when the millisecond changes and monotonic increments inside the same millisecond.
 
 Do not use sortable IDs as bearer secrets. Sortable IDs intentionally expose creation time. For sessions, API keys, password reset links, or private download tokens, generate a separate fully random secret with at least 128 bits of entropy.
 
@@ -252,3 +255,7 @@ With `-tags unsafe_strings`, `WithStringZeroCopy` provides a callback-scoped uns
 - JSON, SQL, text, binary integration
 - optional coordinated 64-bit shortest IDs
 - tests, race tests, fuzz targets, benchmarks, runnable examples
+
+## Benchmark honesty
+
+Not every API can honestly be below 20 ns/op in safe Go. Returning a retained `string` such as `NewString()` must allocate owned immutable storage, and true 128-bit Base62 encoding requires 128-bit division work. The fastest production hot paths are `New()`, `ShortID` generation, `AppendUUID`, `AppendHex`, and caller-owned append APIs. Use `AppendNewText` or `id.AppendText` when avoiding allocations matters.

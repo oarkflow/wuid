@@ -104,24 +104,21 @@ func NewGenerator(options ...Option) *Generator {
 	return g
 }
 
-var defaultGenerator = NewGenerator()
+var defaultFastGenerator = mustNewFastGenerator()
 
-// New returns a new ID from the package-level secure generator.
+// New returns a new UUIDv7-compatible ID from the package-level high-performance generator.
 //
-// For code paths that must handle random-source failures explicitly, use NewE.
-func New() ID { return MustNew() }
+// The default generator is lock-free, seeded with crypto/rand at startup, and
+// uses a monotonic sequence for same-millisecond IDs. Use NewGenerator when you
+// need per-millisecond crypto/rand tails or custom clocks/readers.
+func New() ID { return defaultFastGenerator.New() }
 
-// NewE returns a new ID from the package-level secure generator.
-func NewE() (ID, error) { return defaultGenerator.New() }
+// NewE returns a new ID from the package-level generator. The package-level
+// generator is seeded at init time, so this function currently cannot fail.
+func NewE() (ID, error) { return defaultFastGenerator.New(), nil }
 
-// MustNew returns a new ID or panics if the secure random source fails.
-func MustNew() ID {
-	id, err := defaultGenerator.New()
-	if err != nil {
-		panic(err)
-	}
-	return id
-}
+// MustNew returns a new ID. It is retained for compatibility with earlier APIs.
+func MustNew() ID { return defaultFastGenerator.New() }
 
 // NewString returns a fixed-width 22-character Base62 ID string.
 func NewString() string {
